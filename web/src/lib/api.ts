@@ -108,6 +108,7 @@ import type {
   TaskConstraint,
   TaskCredential,
   TaskCredentialInput,
+  TaskEgressGrant,
   TaskGoal,
   TaskLLMResolutions,
   TaskNode,
@@ -530,7 +531,7 @@ export const api = {
       pct: number | null;
       by_type: { type: string; total: number; tested: number }[];
       // coverage ledger (absent when the feature is off): gaps = open items; an unexamined class is never clean
-      gaps?: { kind: string; surface?: string; risk_area: string }[];
+      gaps?: { kind: string; surface?: string; risk_area: string; vector?: string }[];
       completeness?: { complete: boolean; state: string; caveat: string };
       frontier?: CoverageFrontierReport;
     }>(`/tasks/${id}/coverage`),
@@ -557,6 +558,9 @@ export const api = {
   // Manually edit goal text (and vulnclass): notify the planner it changed "from old to new", revive the task.
   updateGoal: (id: string, goalId: string, text: string, vulnclass?: string) =>
     patch<TaskGoal>(`/tasks/${id}/goals/${goalId}`, { text, vulnclass: vulnclass ?? "" }),
+  // Operator waiver: settle an OPEN goal as abandoned with a recorded reason (server refuses other states).
+  waiveGoal: (id: string, goalId: string, reason: string) =>
+    patch<TaskGoal>(`/tasks/${id}/goals/${goalId}`, { state: "abandoned", reason }),
   // Manually delete a goal (hard delete): notify the planner; deleting does not revive the task.
   deleteGoal: (id: string, goalId: string) => del<{ ok: boolean }>(`/tasks/${id}/goals/${goalId}`),
 
@@ -589,7 +593,7 @@ export const api = {
     post<{ ok: boolean; enabled: boolean }>(`/tasks/${id}/intercept-rules/${ruleId}/toggle`, { enabled }),
 
   // Test scope list of this task (including scopes inherited from source tasks).
-  taskScope: (id: string) => get<{ scope: TaskScopeRow[] }>(`/tasks/${id}/scope`),
+  taskScope: (id: string) => get<{ scope: TaskScopeRow[]; egress: TaskEgressGrant[] }>(`/tasks/${id}/scope`),
   // Enforced sandbox egress allowlist + recent proxy decisions of this task (degraded reads stay 200).
   taskEgress: (id: string) => get<TaskEgressView>(`/tasks/${id}/egress`),
   // Manually add one test scope row (kind=company/root_domain/subdomain/ip/cidr).
@@ -601,8 +605,10 @@ export const api = {
   taskAssetRefs: (id: string, assetId: number) => get<CoverageAssetRefs>(`/tasks/${id}/asset-refs?asset_id=${assetId}`),
 
   // ---- workspace file manager (workDir) ----
-  workspaceList: (path = "") => get<WorkspaceListing>(`/workspace/list?path=${encodeURIComponent(path)}`),
-  workspaceRead: (path: string) => get<WorkspaceFile>(`/workspace/read?path=${encodeURIComponent(path)}`),
+  workspaceList: (path = "", signal?: AbortSignal) =>
+    http<WorkspaceListing>(`/workspace/list?path=${encodeURIComponent(path)}`, { signal }),
+  workspaceRead: (path: string, signal?: AbortSignal) =>
+    http<WorkspaceFile>(`/workspace/read?path=${encodeURIComponent(path)}`, { signal }),
   workspaceWrite: (path: string, content: string) =>
     post<{ ok: boolean; path: string }>(`/workspace/write`, { path, content }),
   workspaceMkdir: (path: string) => post<{ ok: boolean; path: string }>(`/workspace/mkdir`, { path }),
@@ -1049,6 +1055,9 @@ export const api = {
       apply_rules: Boolean(req.apply_rules),
     });
   },
+  // Runs the configured traffic retention sweep once and reports how many
+  // exchanges were deleted. 400 when retention is disabled (0 days).
+  trafficPrune: () => post<{ deleted: number }>(`/traffic/retention/run`, {}),
   // Imports a raw HAR 1.2 JSON document into the traffic store.
   trafficImportHAR: async (rawJSON: string): Promise<TrafficHARImportResult> => {
     if (MOCK) throw new Error(t("HAR import is not available in mock mode"));
@@ -1072,6 +1081,7 @@ export const api = {
       /** Inclusive RFC 3339 capture bounds. */
       since?: string;
       until?: string;
+      company?: number | null;
     } = {},
   ): Promise<TrafficHARExportMeta> => {
     if (MOCK) throw new Error(t("HAR export is not available in mock mode"));
@@ -1087,6 +1097,7 @@ export const api = {
     if (opts.respMax) qs.set("resp_max", opts.respMax);
     if (opts.since) qs.set("since", opts.since);
     if (opts.until) qs.set("until", opts.until);
+    if (opts.company) qs.set("company", String(opts.company));
     const suffix = qs.toString();
     const r = await apiFetch(`/traffic/export/har${suffix ? `?${suffix}` : ""}`);
     if (!r.ok) {
@@ -1137,6 +1148,8 @@ export const api = {
   setDNSLogSettings: (value: { enabled: boolean; server: string; domain: string; token?: string }) =>
     put<{ enabled: boolean; server: string; domain: string; token_set: boolean }>(`/settings/dnslog`, value),
   testDNSLog: () => post<{ ok: boolean }>(`/settings/dnslog/test`, {}),
+  ssrfVerification: () => get<{ url: string }>(`/settings/ssrf-verification`),
+  setSSRFVerification: (url: string) => put<{ url: string }>(`/settings/ssrf-verification`, { url }),
   settings: () => get<Settings>(`/settings`),
   setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
   noiseStatus: () => get<import("@/lib/types").NoiseStatus>(`/settings/noise`),
@@ -1296,6 +1309,7 @@ export const api = {
     custom_headers = "",
     max_tokens_field?: string, // ""=max_tokens | "max_completion_tokens"; omitted = the stored profile's choice
     affinity?: Pick<LLMProfile, "session_header_mode" | "session_recovery_mode" | "prompt_cache_key_mode">,
+    extra_body?: string, // JSON object merged into OpenAI Responses requests; omitted = use the stored profile's value
   ) =>
     // reply = the model's actual reply (truncated); the backend marks a profile that replies with nothing as failed
     post<{
@@ -1320,6 +1334,7 @@ export const api = {
       custom_headers,
       max_tokens_field,
       ...affinity,
+      extra_body,
     }),
   llmProfiles: () => get<{ profiles: LLMProfile[] }>("/llm/profiles").then((r) => arr(r.profiles)),
   saveLLMProfile: (p: {
@@ -1345,6 +1360,7 @@ export const api = {
     streaming?: boolean; // true (default) = streaming | false = non-streaming
     max_tokens?: number; // output cap per reply; 0 = not sent, the server default decides
     max_tokens_field?: string; // ""=max_tokens (default) | "max_completion_tokens" (openai format only)
+    extra_body?: string; // JSON object merged into top-level OpenAI Responses requests
     session_header_mode?: LLMProfile["session_header_mode"];
     session_recovery_mode?: LLMProfile["session_recovery_mode"];
     prompt_cache_key_mode?: LLMProfile["prompt_cache_key_mode"];
