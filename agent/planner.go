@@ -541,6 +541,9 @@ type triggerLookup struct {
 	// blindspots renders the scoped-observation blind spots that remain untested.
 	// Nil in tests that do not care about it.
 	blindspots func(dataEnvelope) string
+	// nodes attaches the full nodes the triggers point at. Nil in tests that do
+	// not care about it.
+	nodes func([]TriggerEvent, dataEnvelope) string
 }
 
 func storeTriggerLookup(ts *db.ExplorationStore) triggerLookup {
@@ -551,6 +554,7 @@ func storeTriggerLookup(ts *db.ExplorationStore) triggerLookup {
 		factIDs:                func(id int64) string { return factIDsYielded(ts, id) },
 		factOnly:               func(env dataEnvelope) string { return factOnlyBlock(ts, env) },
 		blindspots:             func(env dataEnvelope) string { return observationBlindspotBlock(ts, env) },
+		nodes:                  func(evs []TriggerEvent, env dataEnvelope) string { return triggerNodesBlock(ts, evs, env) },
 	}
 }
 
@@ -610,7 +614,11 @@ func plannerSituationalWithMode(evs []TriggerEvent, look triggerLookup, data map
 	if look.blindspots != nil {
 		blindspots = look.blindspots(env)
 	}
-	return env.intro() + renderTriggers(evs, env, look) + renderGraphOverviewWithMode(data, env, compact) + blindspots + block
+	nodes := ""
+	if look.nodes != nil {
+		nodes = look.nodes(evs, env)
+	}
+	return env.intro() + renderTriggers(evs, env, look) + nodes + renderGraphOverviewWithMode(data, env, compact) + blindspots + block
 }
 
 // plannerDefaultTmpl is the built-in EDITABLE body (section [A]) of the planner
@@ -690,8 +698,14 @@ func plannerSystem(goal, dataDir, workDir string) string {
 }
 
 func plannerSystemWithMode(goal, dataDir, workDir string, compact bool) string {
+	return plannerSystemWithModeForTask(goal, dataDir, workDir, compact, 0)
+}
+
+// plannerSystemWithModeForTask is plannerSystemWithMode with the noise block
+// of one task's scenario preset (#2085); taskID 0 keeps the global block.
+func plannerSystemWithModeForTask(goal, dataDir, workDir string, compact bool, taskID int64) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + plannerCompactSystemNote(compact) + untrustedDataRules + plannerPlatformVoiceRule + plannerUnlockedChainsRule + plannerHistoryReadsRule + artifactSpec(workDir) + noiseProfileBlock()
+	return body + plannerCompactSystemNote(compact) + untrustedDataRules + plannerPlatformVoiceRule + plannerUnlockedChainsRule + plannerHistoryReadsRule + artifactSpec(workDir) + noiseProfileBlockForTask(taskID)
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
@@ -777,6 +791,7 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 		tsx.SetAssetStore(as, as.Companies())
 	}
 	tsx.SetTaskID(taskID)
+	tsx.SetProxy(p.proxyAddr, p.proxyCACert)
 	tsx.SetStatefulGuard(intercept.StatefulGuardFromContext(ctx))
 	tsx.SetCoverageEnabled(coverageOn(as, taskID))
 	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
@@ -833,7 +848,7 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	// The main run directory <workDir>/tasks/<taskID>/main; create it first.
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
-	sysBody := plannerSystemWithMode(goal, p.workDir, taskDir, compactView)
+	sysBody := plannerSystemWithModeForTask(goal, p.workDir, taskDir, compactView, taskID)
 	constraints := ""
 	if p.wantConstraints() {
 		constraints = constraintBlock(ts)
@@ -896,6 +911,7 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	// Experimental: when on, noa takes over context compression (archives persist under <workDir>/noa/<SessionID>).
 	noaSession := fmt.Sprintf("exp%d-planner", ts.ID())
 	enableNoa(&opts, p.noaEnabledFn, p.workDir, noaSession, noaWarn(noaSession))
+	proof := endOnTerminalProof(&opts, func() bool { return tsx.GoalMet })
 	// The situation (just-finished intents + the full graph) is now spliced into this
 	// round's user input (see input below). The user message also carries the
 	// instruction + cross-wake todos (todos are the model's own planning scratchpad,
@@ -931,6 +947,7 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 				}
 				toolErrors = append(toolErrors, r.Tool+": "+detail)
 			}
+			r = proof.describe(r, tsx)
 			if emit != nil {
 				r.Worker = "planner" // planner activity has no intent_id (it generates them)
 				emit(r)
