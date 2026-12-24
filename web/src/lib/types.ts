@@ -5,6 +5,26 @@ export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | 
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 export type TaskMode = "goal" | "coverage";
 export type CoverageProfile = "web_api" | "auth_access" | "recon_surface" | "android_apk";
+// Scenario presets (#2085): named bundles of existing knobs chosen at task
+// creation. "" (absent) = no preset, behavior unchanged.
+export type ScenarioPresetName = "lab" | "client" | "bug_bounty";
+export interface ScenarioBundle {
+  noise_profile: string; // off|quiet|balanced|aggressive
+  turbo: boolean; // approvals auto-accepted when true
+  timeout_seconds: number; // 0 = no time limit
+  budget_task_tokens: number; // 0 = uncapped
+  budget_task_turns: number;
+  budget_task_cost_micros: number;
+  budget_intent_tokens: number;
+  budget_intent_turns: number;
+  budget_intent_cost_micros: number;
+}
+export interface ScenarioPreset {
+  name: ScenarioPresetName;
+  label: string;
+  description: string;
+  bundle: ScenarioBundle;
+}
 
 export interface Task {
   id: string;
@@ -48,6 +68,10 @@ export interface Task {
   planning?: TaskPlanning; // planner recovery state; task detail only, absent without a planner_progress row
   target_gate?: boolean; // target approval gate (opt-in; defaults on for scoped tasks); off = no network-target approval and no target rule enforcement
   turbo?: boolean; // Turbo mode (on by default): the platform accepts this task's approvals automatically; block rules and network controls still apply
+  scenario_preset?: ScenarioPresetName | string; // scenario preset chosen at creation (#2085); absent = none
+  scenario_preset_label?: string; // display label, with "(customized)" when the bundle deviates
+  scenario_preset_customized?: boolean;
+  scenario_preset_bundle?: ScenarioBundle; // final recorded bundle values (audit)
 }
 
 // TaskPlanning is the planner_progress row of GET /tasks/{id}.
@@ -584,6 +608,7 @@ export interface Finding {
   id: string;
   finding_id?: string; // row id in the standalone findings table, the handle for status updates (may be missing for old in-task nodes)
   vulnclass: string;
+  cwe?: string; // canonical CWE ID when vulnclass matches the embedded CWE catalog
   name?: string; // vulnerability name; display falls back to vulnclass when empty
   severity: Severity;
   status: FindingStatus;
@@ -1157,7 +1182,52 @@ export interface Settings {
   notify_assets_max_shown?: number; // asset names listed per finding, 0-50, default 3
   // Target noise profile; the stored setting wins over ARTEX_NOISE_PROFILE. Applies to the next request.
   noise_profile?: NoiseProfileName;
+  // Read only: the proxy pool entry the global proxy was activated from ({id, label}, never its address);
+  // null when the global proxy was set by hand or is empty. Saving global_proxy here deactivates the pool.
+  global_proxy_pool_entry?: { id: number; label: string } | null;
+  // Echo URL for the proxy pool health check (http/https). Masked when set, since a path or query can hold
+  // a token; sending the mask back keeps it, "" clears it (the check then tests reachability only).
+  proxy_check_url?: string;
+  proxy_check_url_set?: boolean;
 }
+
+// How a change of the global proxy was applied (proxy pool activation, or a new address on the active entry).
+// saved is always true in a 200 answer; the other steps are best effort.
+export type ProxyApplyStep = "ok" | "failed" | "skipped";
+export type ProxyPoolApplied = {
+  saved: boolean;
+  recorder: ProxyApplyStep; // the recording proxy's upstream
+  browser_sync: ProxyApplyStep; // the browser MCP's --proxy-server; a running browser takes it on restart
+  agents: ProxyApplyStep; // agent rebuild, for capture-off Bash and WebFetch
+};
+
+// Result of POST /api/proxy-pool/{id}/check. error and note are fixed server text.
+export type ProxyCheckResult = {
+  ok: boolean;
+  mode: "echo" | "reachability";
+  handshake?: "tcp" | "tls" | "socks5" | "socks5_auth"; // reachability only
+  latency_ms: number;
+  egress_ip?: string; // echo only
+  error?: string;
+  note?: string;
+};
+
+// A proxy pool entry (#545). The address is never returned: address is the mask when one is stored.
+export type ProxyPoolEntry = {
+  id: number;
+  label: string;
+  address: string;
+  address_set: boolean;
+  enabled: boolean;
+  active: boolean;
+  egress_ip: string | null; // null: never learned (no echo URL, or never checked)
+  last_check_at: string | null;
+  last_check_ok: boolean | null;
+  created_at: string;
+  updated_at: string;
+  applied?: ProxyPoolApplied;
+  check?: ProxyCheckResult;
+};
 
 export type NoiseProfileName = "off" | "quiet" | "balanced" | "aggressive";
 

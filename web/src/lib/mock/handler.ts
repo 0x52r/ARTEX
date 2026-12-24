@@ -22,6 +22,7 @@ import type {
   FindingTraffic,
   FindingTrafficBinding,
   IntentAsset,
+  NotificationFilter,
   ScopeRow,
   Task,
   TaskArchive,
@@ -1236,6 +1237,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       target_gate: requestedTargetGate ?? hasScope,
       target_gate_opt_out: requestedTargetGate === false,
       turbo: b.turbo !== false,
+      scenario_preset: typeof b.scenario_preset === "string" && b.scenario_preset ? b.scenario_preset : undefined,
       created_at: now.toISOString(),
       created_unix: Math.floor(now.getTime() / 1000),
       paused: false,
@@ -1346,6 +1348,21 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     task.category_id = category?.id;
     task.category_name = category?.name;
     return task;
+  }
+  if (path === "/scenario-presets" && m === "GET") {
+    // Mirrors the backend built-ins (#2085); keep values in sync with scenario/scenario.go.
+    const bundle = (noise_profile: string, turbo: boolean, timeout_seconds: number, tt: number, tturns: number, it: number, iturns: number) => ({
+      noise_profile, turbo, timeout_seconds,
+      budget_task_tokens: tt, budget_task_turns: tturns, budget_task_cost_micros: 0,
+      budget_intent_tokens: it, budget_intent_turns: iturns, budget_intent_cost_micros: 0,
+    });
+    return {
+      presets: [
+        { name: "lab", label: "Lab", description: "", bundle: bundle("aggressive", true, 0, 5000000, 500, 500000, 50) },
+        { name: "client", label: "Client engagement", description: "", bundle: bundle("quiet", false, 14400, 1000000, 200, 200000, 30) },
+        { name: "bug_bounty", label: "Bug bounty", description: "", bundle: bundle("quiet", false, 7200, 500000, 100, 100000, 20) },
+      ],
+    };
   }
   if (path === "/task-templates" && m === "GET") return { templates: mockTaskTemplates };
   if (path === "/task-templates" && m === "POST") {
@@ -1715,6 +1732,13 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       defaults: { digest_interval_min: 10 },
       stats: { channels: 0, channels_on: 0, pending: 0, failed: 0, sent_today: 0, backlog_age_ms: 0 },
     };
+  if (seg[0] === "notify" && seg[1] === "channels" && (m === "POST" || m === "PATCH")) {
+    const filter = b.filter as Partial<NotificationFilter> | undefined;
+    for (const key of ["task_ids", "asset_ids"] as const) {
+      const bad = filter?.[key]?.find((id) => id <= 0);
+      if (bad !== undefined) throw new ApiError(`invalid ${key} entry ${bad}; IDs must be positive integers`, 400);
+    }
+  }
   if (path === "/notify/channels") return { channels: [] };
   if (path === "/notify/deliveries") return { deliveries: [], total: 0, page: 1, page_size: 50 };
   if (path === "/workspace/list") return D.workspaceList(q.get("path") ?? "");
@@ -2383,10 +2407,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     ssrfVerificationURL = String(b.url ?? "");
     return { url: ssrfVerificationURL };
   }
-  if (path === "/settings" && m === "GET") return D.settings;
-  if (path === "/settings" && m === "PUT") return { ...D.settings, ...b };
+  if (path === "/settings" && m === "GET") return mockSettings();
+  if (path === "/settings" && m === "PUT") return mockSettings(b);
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
   if (path === "/settings/global-proxy/test") return { ok: true, latency_ms: 120, ip: "203.0.113.7" };
+  if (seg[0] === "proxy-pool") return mockProxyPool(m, seg, b);
   if (path === "/settings/python/detect") return { python_interpreter: "/usr/bin/python3" };
   if (path === "/chat")
     return {
@@ -2694,3 +2719,180 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
 }
 
 let ssrfVerificationURL = "";
+
+// Proxy pool (#545), in memory. Like the server, it never returns an address.
+type MockPoolEntry = import("@/lib/types").ProxyPoolEntry;
+const mockPool: MockPoolEntry[] = [];
+const mockPoolAddresses = new WeakMap<MockPoolEntry, string>();
+
+// Close to the server's NormalizeProxyAddress: scheme and host in lower case
+// and the default port made explicit, so "http://h" and "http://h:80" are the
+// same address. Known difference, demo only: URL canonicalizes shorthand and
+// integer IPv4 hosts (127.1, 2130706433) that the server keeps as typed.
+// Anything that does not parse is kept as typed.
+function mockNormalizeProxyAddress(raw: string): string {
+  const trimmed = raw.trim();
+  try {
+    const u = new URL(trimmed);
+    const scheme = u.protocol.slice(0, -1).toLowerCase();
+    const defaults: Record<string, string> = { http: "80", https: "443", socks5: "1080" };
+    if (!(scheme in defaults)) return trimmed;
+    const user = u.username ? `${u.username}${u.password ? `:${u.password}` : ""}@` : "";
+    const port = String(Number(u.port || defaults[scheme]));
+    return `${scheme}://${user}${u.hostname.toLowerCase()}:${port}`;
+  } catch {
+    return trimmed;
+  }
+}
+
+// The handshake a reachability check reports, by scheme, as the server does.
+function mockHandshake(address: string): "tcp" | "tls" | "socks5" | "socks5_auth" {
+  if (address.startsWith("http://")) return "tcp";
+  if (address.startsWith("https://")) return "tls";
+  return address.includes("@") ? "socks5_auth" : "socks5";
+}
+// The server's checks on a new or edited entry, with its messages.
+function mockInvalid(reason: string): Error {
+  return new Error(`invalid proxy pool entry: ${reason}`);
+}
+function mockValidAddress(raw: string): string {
+  const trimmed = raw.trim();
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    // The server checks the scheme first: "http:host" is then an opaque URL
+    // (no path allowed), and "host:port" or a bare host has no usable scheme.
+    if (/^(https?|socks5):/i.test(trimmed)) throw mockInvalid("a proxy address has no path, query or fragment");
+    throw mockInvalid("use an http://, https:// or socks5:// address");
+  }
+  let u: URL;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    throw mockInvalid("the address does not parse as a URL");
+  }
+  if (!["http:", "https:", "socks5:"].includes(u.protocol.toLowerCase())) {
+    throw mockInvalid("use an http://, https:// or socks5:// address");
+  }
+  // Read from the text as typed: URL resolves "/a/.." and drops a bare "?".
+  const typed = raw.trim();
+  const afterScheme = typed.slice(typed.indexOf("//") + 2);
+  const authorityEnd = afterScheme.search(/[/?#\\]/);
+  const rest = authorityEnd < 0 ? "" : afterScheme.slice(authorityEnd);
+  if (rest !== "" && rest !== "/") throw mockInvalid("a proxy address has no path, query or fragment");
+  if (!u.hostname) throw mockInvalid("the address has no host");
+  const authority = authorityEnd < 0 ? afterScheme : afterScheme.slice(0, authorityEnd);
+  if (authority.endsWith(":")) throw mockInvalid("the port is empty");
+  if (u.port === "0") throw mockInvalid("the port must be between 1 and 65535");
+  return mockNormalizeProxyAddress(raw);
+}
+function mockValidLabel(raw: unknown): string {
+  const label = String(raw ?? "").trim();
+  if (!label) throw mockInvalid("a label is required");
+  if ([...label].length > 100) throw mockInvalid("the label exceeds 100 characters");
+  return label;
+}
+function mockCheckDuplicate(address: string, self?: MockPoolEntry) {
+  for (const x of mockPool) {
+    if (x !== self && mockPoolAddresses.get(x) === address) {
+      throw new Error("a proxy pool entry with this address already exists");
+    }
+  }
+}
+let mockPoolNextID = 1;
+let mockGlobalProxySet = false;
+let mockCheckURLSet = false;
+
+// Settings with the pool's view, masked like the server's: a global proxy saved
+// here deactivates the pool, and a masked value sent back keeps the stored one.
+function mockSettings(patch?: Record<string, unknown>): unknown {
+  const masked = (v: unknown) =>
+    String(v ?? "")
+      .trim()
+      .startsWith("__masked__");
+  if (patch && "global_proxy" in patch && !masked(patch.global_proxy)) {
+    mockGlobalProxySet = String(patch.global_proxy ?? "").trim() !== "";
+    for (const x of mockPool) x.active = false;
+  }
+  if (patch && "proxy_check_url" in patch && !masked(patch.proxy_check_url)) {
+    mockCheckURLSet = String(patch.proxy_check_url ?? "").trim() !== "";
+  }
+  const active = mockPool.find((x) => x.active);
+  const { global_proxy: _gp, proxy_check_url: _cu, ...rest } = patch ?? {};
+  return {
+    ...D.settings,
+    ...rest,
+    global_proxy: mockGlobalProxySet || active ? "__masked__" : "",
+    global_proxy_pool_entry: active ? { id: active.id, label: active.label } : null,
+    proxy_check_url: mockCheckURLSet ? "__masked__" : "",
+    proxy_check_url_set: mockCheckURLSet,
+  };
+}
+
+function mockProxyPool(m: string, seg: string[], b: Record<string, unknown>): unknown {
+  const now = new Date().toISOString();
+  if (seg.length === 1 && m === "GET") return structuredClone({ entries: mockPool });
+  if (seg.length === 1 && m === "POST") {
+    const label = mockValidLabel(b.label);
+    const address = mockValidAddress(String(b.address ?? ""));
+    mockCheckDuplicate(address);
+    const e: MockPoolEntry = {
+      id: mockPoolNextID++,
+      label,
+      address: "__masked__",
+      address_set: true,
+      enabled: b.enabled !== false,
+      active: false,
+      egress_ip: null,
+      last_check_at: null,
+      last_check_ok: null,
+      created_at: now,
+      updated_at: now,
+    };
+    mockPoolAddresses.set(e, address);
+    mockPool.push(e);
+    return structuredClone(e);
+  }
+  const e = mockPool.find((x) => x.id === Number(seg[1]));
+  if (!e) throw new Error("proxy pool entry not found");
+  const applied = { saved: true, recorder: "ok", browser_sync: "skipped", agents: "ok" } as const;
+  if (seg.length === 2 && m === "PATCH") {
+    if (b.enabled === false && e.active) throw new Error("the active proxy pool entry cannot be disabled or deleted");
+    const label = typeof b.label === "string" ? mockValidLabel(b.label) : undefined;
+    const typed = typeof b.address === "string" ? b.address.trim() : undefined;
+    // The UI leaves the address out to keep it; a blank one is refused, as on the server.
+    const address = typed === undefined || typed.startsWith("__masked__") ? "" : mockValidAddress(typed);
+    if (address !== "") mockCheckDuplicate(address, e);
+    if (label !== undefined) e.label = label;
+    if (typeof b.enabled === "boolean") e.enabled = b.enabled;
+    const moved = address !== "" && address !== mockPoolAddresses.get(e);
+    if (moved) {
+      mockPoolAddresses.set(e, address);
+      e.egress_ip = null;
+      e.last_check_at = null;
+      e.last_check_ok = null;
+    }
+    e.updated_at = now;
+    return structuredClone(moved && e.active ? { ...e, applied } : e);
+  }
+  if (seg.length === 2 && m === "DELETE") {
+    if (e.active) throw new Error("the active proxy pool entry cannot be disabled or deleted");
+    mockPool.splice(mockPool.indexOf(e), 1);
+    return { deleted: e.id };
+  }
+  if (seg[2] === "activate" && m === "POST") {
+    if (!e.enabled) throw new Error("a disabled proxy pool entry cannot be activated");
+    for (const x of mockPool) x.active = x === e;
+    mockGlobalProxySet = true;
+    return structuredClone({ ...e, applied });
+  }
+  if (seg[2] === "check" && m === "POST") {
+    const egressIP = mockCheckURLSet ? "203.0.113.7" : null;
+    const check: NonNullable<MockPoolEntry["check"]> = egressIP
+      ? { ok: true, mode: "echo", egress_ip: egressIP, latency_ms: 85 }
+      : { ok: true, mode: "reachability", handshake: mockHandshake(mockPoolAddresses.get(e) ?? ""), latency_ms: 85 };
+    e.egress_ip = egressIP;
+    e.last_check_at = now;
+    e.last_check_ok = check.ok;
+    return structuredClone({ ...e, check });
+  }
+  throw new Error("mock: unsupported proxy pool route");
+}
